@@ -24,7 +24,7 @@ window:
   monitor_distance_cm: 60
 
 task:
-  task_name: oddball_mmn_preview
+  task_name: oddball_mmn
   save_path: ./outputs/human
   language: Chinese
   voice_name: zh-CN-YunyangNeural
@@ -37,6 +37,11 @@ task:
   delta: 1
   seed_mode: same_across_sub
   overall_seed: 2025
+  demo_settings:
+    total_trials: 10
+    total_blocks: 1
+    trial_per_block: 10
+    overall_seed: 18018
   input_mode: keyboard
   hide_cursor: true
   force_quit_enabled: true
@@ -54,6 +59,31 @@ stimuli:
     text: "+"
     color: white
     height: 48
+
+  blank: {type: text, text: "", color: white, height: 1}
+  demo_instruction:
+    type: text
+    font: SimHei
+    text: |
+      视觉 Oddball 演示（共 10 次）
+
+      看到红色星形（★）时按空格键。
+      白色圆圈（○）和黄色三角形（△）出现时请勿按键。
+      请注视中央，按空格键开始。
+    color: white
+    height: 28
+    wrapWidth: 980
+
+  demo_goodbye:
+    type: text
+    font: SimHei
+    text: |
+      演示结束
+      本次仅用于熟悉流程，数据不计入正式实验。
+      按空格键退出。
+    color: white
+    height: 28
+    wrapWidth: 900
 
   instruction_text:
     type: text

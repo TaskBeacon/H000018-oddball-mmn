@@ -6,7 +6,7 @@ import {
   type TrialSnapshot
 } from "psyflow-web";
 
-function classifyOutcome(
+export function classifyOutcome(
   condition: string,
   responseKey: unknown,
   responseKeys: string[]
@@ -97,7 +97,7 @@ export function run_trial(
       onset_trigger: trigger(`${cond}_stimulus_onset`),
       response_trigger: trigger(`${cond}_key_press`),
       timeout_trigger: trigger(`${cond}_no_response`),
-      terminate_on_response: true
+      terminate_on_response: false
     })
     .set_state({
       expected_response: expectedResponseKey,
@@ -135,6 +135,7 @@ export function run_trial(
   trial.finalize((snapshot, _runtime, helpers) => {
     helpers.setTrialState("expected_response", expectedResponseKey);
     helpers.setTrialState("response_key", snapshot.units.stimulus?.response_key ?? null);
+    helpers.setTrialState("response_rt", snapshot.units.stimulus?.rt ?? null);
     helpers.setTrialState("response_made", snapshot.units.stimulus?.response_made ?? false);
     helpers.setTrialState("outcome", snapshot.units.stimulus?.outcome ?? null);
     helpers.setTrialState("accuracy", snapshot.units.stimulus?.accuracy ?? false);

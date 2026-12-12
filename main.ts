@@ -9,6 +9,7 @@ import {
   next_trial_id,
   parsePsyflowConfig,
   reset_trial_counter,
+  set_trial_context,
   type CompiledTrial,
   type Resolvable,
   type RuntimeView,
@@ -17,35 +18,100 @@ import {
   type TrialSnapshot
 } from "psyflow-web";
 
-import configText from "./config/config.yaml?raw";
 import { run_trial } from "./src/run_trial";
-import {
-  generate_oddball_conditions,
-  resolve_generation_settings,
-  summarizeBlock,
-  summarizeOverall
-} from "./src/utils";
+import { stabilizeFirstTrial, summarizeOverall, summarizeBlock } from "./src/utils";
 
 const instructionVoiceAsset = new URL("./assets/instruction_text_voice.mp3", import.meta.url).href;
 
-function buildWaitTrial(
-  meta: { trial_id: string; condition: string; trial_index: number },
-  blockId: string | null,
-  unitLabel: string,
-  stimInputs: Array<Resolvable<StimRef | StimSpec | null>>
-): CompiledTrial {
-  const trial = new TrialBuilder({
-    trial_id: meta.trial_id,
-    block_id: blockId,
-    trial_index: meta.trial_index,
-    condition: meta.condition
+type Input = Resolvable<StimRef | StimSpec | null>;
+
+export function buildTrials(subject: Record<string, unknown>, base: TaskSettings, stimBank: StimBank,
+                            generation: Record<string, unknown>): CompiledTrial[] {
+  const demo = subject.preview_mode === "demo";
+  const subjectId = String(subject.subject_id ?? (demo ? "demo" : "")).trim();
+  if (!subjectId) throw new Error("Subject ID is required");
+  const settings = TaskSettings.from_dict({
+    ...base, ...(demo ? base.demo_settings as object : {}), block_seed: []
   });
-  trial.unit(unitLabel).addStim(...stimInputs).waitAndContinue();
-  return trial.build();
+  settings.add_subinfo({ subject_id: subjectId });
+  const weightMap = generation.weights as Record<string, number>;
+  const weights = settings.conditions.map(label => weightMap[label]);
+  if (settings.total_trials !== (demo ? 10 : 270) || settings.total_blocks !== (demo ? 1 : 3)
+      || settings.conditions.join(",") !== "standard,deviant,target" || settings.key_list.join(",") !== "space"
+      || weights.join(",") !== "0.7,0.2,0.1" || generation.order !== "random"
+      || generation.first_trial_label !== "standard" || settings.fixation_duration !== .3
+      || settings.stimulus_duration !== .5 || settings.iti_duration !== .5) {
+    throw new Error("Invalid visual oddball profile");
+  }
+  reset_trial_counter();
+  const triggers = settings.triggers as Record<string, number>;
+  const timeline: CompiledTrial[] = [];
+  let index = 0;
+  function screen(id: string, label: string, inputs: Input[], marker?: number) {
+    const trial = new TrialBuilder({
+      trial_id: id, condition: label, block_id: id, trial_index: index++
+    }).excludeFromReduced();
+    const unit = trial.unit(label).addStim(...inputs);
+    set_trial_context(unit, {
+      trial_id: id, phase: label, block_id: id, condition_id: label,
+      valid_keys: marker == null ? ["space"] : [], deadline_s: marker == null ? null : .001,
+      task_factors: { stage: label }, stim_id: marker == null ? label : "blank"
+    });
+    if (marker == null) unit.waitAndContinue({ keys: ["space"] });
+    else unit.show({ duration: .001, onset_trigger: marker });
+    timeline.push(trial.build());
+  }
+  function signal(name: string, id = name) {
+    screen(id, name, [stimBank.get("blank")], triggers[name]);
+  }
+  signal("exp_onset");
+  const intro: Input[] = [stimBank.get(demo ? "demo_instruction" : "instruction_text")];
+  if (!demo && settings.voice_enabled) intro.push(stimBank.get("instruction_text_voice"));
+  screen("instruction", "instruction_text", intro);
+  for (let blockIndex = 0; blockIndex < settings.total_blocks; blockIndex++) {
+    const blockId = `block_${blockIndex}`;
+    const countdown = count_down({
+      seconds: 3, block_id: blockId, trial_index_start: index, trial_id_prefix: `countdown_${blockId}`,
+      stim: { color: "white", height: 48 }
+    });
+    timeline.push(...countdown.map(t => ({...t, exclude_from_reduced: true})));
+    index += countdown.length;
+    const block = new BlockUnit({
+      block_id: blockId, block_idx: blockIndex, settings
+    }).generate_conditions({ weights: weights.map(w => Math.round(w * 100)) });
+    stabilizeFirstTrial(block.conditions);
+    signal("block_onset", blockId + "_start");
+    for (const condition of block.conditions) {
+      const trial = new TrialBuilder({
+        trial_id: next_trial_id(), block_id: blockId, trial_index: index++, condition
+      });
+      trial.setTrialState("subject_id", subjectId);
+      trial.setTrialState("run_mode", demo ? "demo" : "human");
+      trial.setTrialState("synthetic_fixture", demo);
+      trial.setTrialState("schedule_seed", block.seed);
+      run_trial(trial, condition, { settings, stimBank, block_id: blockId, block_idx: blockIndex });
+      timeline.push(trial.build());
+    }
+    signal("block_end", blockId + "_end");
+    screen(blockId + "_feedback", "block_feedback", [
+      (_snapshot: TrialSnapshot, runtime: RuntimeView) => stimBank.get_and_format("block_break", {
+        block_num: blockIndex + 1, total_blocks: settings.total_blocks,
+        ...summarizeBlock(runtime.getReducedRows(), blockId)
+      })
+    ]);
+  }
+  screen("goodbye", "goodbye", [demo ? stimBank.get("demo_goodbye") :
+    (_snapshot: TrialSnapshot, runtime: RuntimeView) => stimBank.get_and_format(
+      "good_bye", summarizeOverall(runtime.getReducedRows())
+    )]);
+  signal("exp_end");
+  return timeline;
 }
 
 export async function run(root: HTMLElement): Promise<void> {
-  const parsed = parsePsyflowConfig(configText, import.meta.url);
+  const config = await fetch(new URL("./config/config.yaml", import.meta.url));
+  if (!config.ok) throw new Error("Could not load visual oddball configuration");
+  const parsed = parsePsyflowConfig(await config.text(), import.meta.url);
   const settings = TaskSettings.from_dict(parsed.task_config);
   const subInfo = new SubInfo(parsed.subform_config);
   const stimBank = new StimBank(parsed.stim_config);
@@ -72,120 +138,9 @@ export async function run(root: HTMLElement): Promise<void> {
     settings,
     subInfo,
     stimBank,
-    buildTrials: (): CompiledTrial[] => {
-      reset_trial_counter();
-      const compiledTrials: CompiledTrial[] = [];
-      const trialPerBlock = Math.max(
-        1,
-        Number(settings.trials_per_block ?? settings.trial_per_block ?? 1)
-      );
-      const conditionLabels =
-        Array.isArray(settings.conditions) && settings.conditions.length > 0
-          ? settings.conditions.map(String)
-          : ["standard", "deviant", "target"];
-      const generationSettings = resolve_generation_settings(conditionLabels, conditionGenerationConfig);
-
-      const instructionInputs: Array<Resolvable<StimRef | StimSpec | null>> = [stimBank.get("instruction_text")];
-      if (settings.voice_enabled) {
-        instructionInputs.push(stimBank.get("instruction_text_voice"));
-      }
-      compiledTrials.push(
-        buildWaitTrial(
-          { trial_id: "instruction", condition: "instruction", trial_index: -1 },
-          null,
-          "instruction_text",
-          instructionInputs
-        )
-      );
-
-      const totalBlocks = Math.max(1, Number(settings.total_blocks ?? 1));
-      for (let blockIndex = 0; blockIndex < totalBlocks; blockIndex += 1) {
-        const blockId = `block_${blockIndex}`;
-        compiledTrials.push(
-          ...count_down({
-            seconds: 3,
-            block_id: blockId,
-            trial_id_prefix: `countdown_${blockId}`,
-            stim: { color: "white", height: 3.5 }
-          })
-        );
-
-        const block = new BlockUnit({
-          block_id: blockId,
-          block_idx: blockIndex,
-          settings,
-          n_trials: trialPerBlock
-        }).generate_conditions({
-          func: generate_oddball_conditions,
-          args: [generationSettings]
-        });
-
-        block.conditions.forEach((condition, trialIndex) => {
-          const trial = new TrialBuilder({
-            trial_id: next_trial_id(),
-            block_id: block.block_id,
-            trial_index: trialIndex,
-            condition
-          });
-          run_trial(trial, condition, {
-            settings,
-            stimBank,
-            block_id: block.block_id,
-            block_idx: blockIndex
-          });
-          compiledTrials.push(trial.build());
-        });
-
-        compiledTrials.push(
-          buildWaitTrial(
-            {
-              trial_id: `block_break_${blockIndex}`,
-              condition: "block_break",
-              trial_index: Number(block.conditions.length) + blockIndex
-            },
-            block.block_id,
-            "block_feedback",
-            [
-              (_snapshot: TrialSnapshot, runtime: RuntimeView) => {
-                const metrics = summarizeBlock(runtime.getReducedRows(), block.block_id);
-                return stimBank.get_and_format("block_break", {
-                  block_num: blockIndex + 1,
-                  total_blocks: settings.total_blocks,
-                  overall_accuracy: metrics.overall_accuracy,
-                  target_hit_rate: metrics.target_hit_rate,
-                  false_alarm_rate: metrics.false_alarm_rate
-                });
-              }
-            ]
-          )
-        );
-      }
-
-      compiledTrials.push(
-        buildWaitTrial(
-          {
-            trial_id: "goodbye",
-            condition: "goodbye",
-            trial_index: Number(settings.total_trials ?? 0)
-          },
-          null,
-          "goodbye",
-          [
-            (_snapshot: TrialSnapshot, runtime: RuntimeView) => {
-              const metrics = summarizeOverall(runtime.getReducedRows());
-              return stimBank.get_and_format("good_bye", metrics);
-            }
-          ]
-        )
-      );
-
-      return compiledTrials;
-    }
+    buildTrials: subject => buildTrials(subject, settings, stimBank, conditionGenerationConfig)
   });
 }
 
-export async function main(root: HTMLElement): Promise<void> {
-  await run(root);
-}
-
-export default main;
+export default run;
+export { run as main };
